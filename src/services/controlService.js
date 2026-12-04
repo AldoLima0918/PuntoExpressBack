@@ -61,6 +61,7 @@ const obtenerLogoAlianza = async (idAlianza) => {
 
 
 const listarRecepcionesActivas = async (filtros = {}) => {
+  const orden = filtros.orden === "desc" ? "DESC" : "ASC";
 
   try {
 
@@ -202,7 +203,7 @@ const listarRecepcionesActivas = async (filtros = {}) => {
 
          WHERE ${where}
 
-         ORDER BY r.fecha_recepcion ASC, r.id_recepcion ASC`,
+         ORDER BY r.fecha_recepcion ${orden}, r.id_recepcion ${orden}`,
 
         valores
 
@@ -252,7 +253,7 @@ const listarRecepcionesActivas = async (filtros = {}) => {
 
            FROM recepcion r WHERE ${where}
 
-           ORDER BY r.fecha_recepcion ASC, r.id_recepcion ASC
+           ORDER BY r.fecha_recepcion ${orden}, r.id_recepcion ${orden}
 
            LIMIT $${valores.length + 1} OFFSET $${valores.length + 2}`,
 
@@ -276,7 +277,7 @@ const listarRecepcionesActivas = async (filtros = {}) => {
 
            WHERE r.id_recepcion = ANY($1::int[]) AND r.estado = 'pendiente'
 
-           ORDER BY r.fecha_recepcion ASC, r.id_recepcion ASC`,
+           ORDER BY r.fecha_recepcion ${orden}, r.id_recepcion ${orden}`,
 
           [idsZona.slice(offset, offset + limite)]
 

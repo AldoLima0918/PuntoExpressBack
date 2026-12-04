@@ -40,7 +40,7 @@ const normalizarFecha = (valor) => {
 // ============================================
 const obtenerEstadoCaja = async ({ idUsuario, rol, idCajaQuery }) => {
   try {
-    const esAdmin = rol === "administrador";
+    const esAdmin = (rol === "administrador" || rol === "admin");
 
     if (esAdmin) {
       if (!idCajaQuery) {
@@ -133,128 +133,68 @@ const obtenerEstadoCaja = async ({ idUsuario, rol, idCajaQuery }) => {
 // ============================================
 // LISTAR TRANSACCIONES
 // ============================================
-const listarTransacciones = async ({
-  desde,
-  hasta,
-  soloMias,
-  idUsuario,
-  rol,
-  idCajaQuery,
-}) => {
-  try {
-    const esAdmin = rol === "administrador";
-
-    // ── Determinar qué caja ────────────────────
-    let idCaja;
-    if (esAdmin) {
-      if (!idCajaQuery) {
-        return {
-          success: true,
-          transacciones: [],
-          resumen: { ingresos: 0, egresos: 0, total: 0 },
-        };
-      }
-      idCaja = Number(idCajaQuery);
-    } else {
-      idCaja = await obtenerCajaDeUsuario(idUsuario);
-      if (!idCaja) {
-        return {
-          success: true,
-          transacciones: [],
-          resumen: { ingresos: 0, egresos: 0, total: 0 },
-        };
-      }
-    }
-
-    // ── Normalizar fechas ──────────────────────
-    const desdeNorm = normalizarFecha(desde);
-    const hastaNorm = normalizarFecha(hasta);
-
-    // ── Filtros dinámicos ─────────────────────
-    const condiciones = ["tc.id_caja = $1"];
-    const params = [idCaja];
-    let idx = 2;
-
-    if (desdeNorm) {
-      condiciones.push(`tc.fecha::date >= $${idx}::date`);
-      params.push(desdeNorm);
-      idx++;
-    }
-    if (hastaNorm) {
-      condiciones.push(`tc.fecha::date <= $${idx}::date`);
-      params.push(hastaNorm);
-      idx++;
-    }
-    if (soloMias && idUsuario) {
-      condiciones.push(`tc.id_usuario = $${idx}`);
-      params.push(idUsuario);
-      idx++;
-    }
-
-    const where = condiciones.join(" AND ");
-
-    // Log temporal para verificar (quitar después)
-    console.log("[CAJA] WHERE:", where);
-    console.log("[CAJA] PARAMS:", params);
-
-    const result = await query(
-      `SELECT
-         tc.id_transaccion_caja,
-         tc.id_caja,
-         tc.fecha,
-         tc.id_usuario,
-         tc.monto_nuevo,
-         tc.monto_anterior,
-         tc.monto,
-         tc.tipo_movimiento,
-         tc.descripcion,
-         tc.id_venta,
-         p.nombres   AS usuario_nombre,
-         p.apellidos AS usuario_apellido
-       FROM transaccion_caja tc
-       INNER JOIN usuario u ON tc.id_usuario = u.id_usuario
-       INNER JOIN persona p ON u.id_persona = p.id_persona
-       WHERE ${where}
-       ORDER BY tc.fecha DESC, tc.id_transaccion_caja DESC`,
-      params
-    );
-
-    const transacciones = result.rows.map((row) => ({
-      id_transaccion_caja: row.id_transaccion_caja,
-      id_caja: row.id_caja,
-      fecha: row.fecha,
-      id_usuario: row.id_usuario,
-      usuario_nombre: row.usuario_nombre,
-      usuario_apellido: row.usuario_apellido,
-      monto_nuevo: Number(row.monto_nuevo),
-      monto_anterior: Number(row.monto_anterior),
-      monto: Number(row.monto),
-      tipo_movimiento: row.tipo_movimiento,
-      descripcion: row.descripcion,
-      id_venta: row.id_venta,
-    }));
-
-    const ingresos = transacciones
-      .filter((t) => t.tipo_movimiento === "ingreso")
-      .reduce((s, t) => s + t.monto, 0);
-
-    const egresos = transacciones
-      .filter((t) => t.tipo_movimiento === "egreso")
-      .reduce((s, t) => s + t.monto, 0);
-
-    return {
-      success: true,
-      transacciones,
-      resumen: {
-        ingresos: Number(ingresos.toFixed(2)),
-        egresos: Number(egresos.toFixed(2)),
-        total: Number((ingresos - egresos).toFixed(2)),
-      },
-    };
-  } catch (error) {
-    console.error("Error al listar transacciones:", error);
-    throw error;
+const listarTransacciones = async ({ desde, hasta, soloMias, idUsuario, rol, idCajaQuery, pagina }) => {
+  const limite = 20;
+  const solicitada = Math.max(1, Math.min(1000000, Number.parseInt(pagina, 10) || 1));
+  const vacio = { success: true, transacciones: [], resumen: { ingresos: 0, egresos: 0, total: 0 }, pagina: 1, limite, total: 0, totalPaginas: 1 };
+  if (!idUsuario) throw new Error("Usuario no autenticado");
+  const esAdmin = rol === "administrador" || rol === "admin";
+  const idCaja = esAdmin ? idCajaQuery : await obtenerCajaDeUsuario(idUsuario);
+  if (!idCaja) return vacio;
+  const condiciones = ["tc.id_caja = $1"];
+  const params = [idCaja];
+  const desdeNorm = normalizarFecha(desde);
+  const hastaNorm = normalizarFecha(hasta);
+  if ((desde && !desdeNorm) || (hasta && !hastaNorm) || (desdeNorm && hastaNorm && desdeNorm > hastaNorm)) {
+    return { ...vacio, success: false, message: "Rango de fechas inválido" };
   }
+  if (desdeNorm) {
+    params.push(desdeNorm);
+    condiciones.push(`tc.fecha >= $${params.length}::date`);
+  }
+  if (hastaNorm) {
+    params.push(hastaNorm);
+    condiciones.push(`tc.fecha < ($${params.length}::date + INTERVAL '1 day')`);
+  }
+  if (!esAdmin || soloMias) {
+    params.push(idUsuario);
+    condiciones.push(`tc.id_usuario = $${params.length}`);
+  }
+  const where = condiciones.join(" AND ");
+  params.push(solicitada, limite);
+  const paginaParam = `$${params.length - 1}::int`;
+  const limiteParam = `$${params.length}::int`;
+  // Una sola sentencia: resumen y página comparten la misma instantánea.
+  const result = await query(`
+    WITH resumen AS (
+      SELECT COUNT(*)::int AS cantidad,
+        COALESCE(SUM(tc.monto) FILTER (WHERE tc.tipo_movimiento = 'ingreso'), 0) AS ingresos,
+        COALESCE(SUM(tc.monto) FILTER (WHERE tc.tipo_movimiento = 'egreso'), 0) AS egresos
+      FROM transaccion_caja tc WHERE ${where}
+    ), meta AS (
+      SELECT *, GREATEST(1, CEIL(cantidad::numeric / ${limiteParam})::int) AS paginas FROM resumen
+    ), pag AS (
+      SELECT *, LEAST(${paginaParam}, paginas) AS pagina FROM meta
+    ), filas AS (
+      SELECT tc.id_transaccion_caja, tc.id_caja,
+        to_char(tc.fecha, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha,
+        tc.fecha AS fecha_orden, tc.id_usuario, tc.monto_nuevo, tc.monto_anterior, tc.monto,
+        tc.tipo_movimiento, tc.descripcion, tc.id_venta,
+        p.nombres AS usuario_nombre, p.apellidos AS usuario_apellido
+      FROM transaccion_caja tc
+      INNER JOIN usuario u ON tc.id_usuario = u.id_usuario
+      INNER JOIN persona p ON u.id_persona = p.id_persona
+      WHERE ${where}
+      ORDER BY tc.fecha DESC, tc.id_transaccion_caja DESC
+      LIMIT ${limiteParam} OFFSET (SELECT (pagina - 1) * ${limiteParam} FROM pag)
+    )
+    SELECT cantidad, ingresos, egresos, ingresos - egresos AS neto, paginas, pagina,
+      COALESCE((SELECT json_agg(to_jsonb(f) - 'fecha_orden' ORDER BY f.fecha_orden DESC, f.id_transaccion_caja DESC) FROM filas f), '[]'::json) AS transacciones
+    FROM pag`, params);
+  const r = result.rows[0];
+  return { success: true, transacciones: r.transacciones.map(t => ({ ...t, monto: Number(t.monto), monto_anterior: Number(t.monto_anterior), monto_nuevo: Number(t.monto_nuevo) })),
+    resumen: { ingresos: Number(r.ingresos), egresos: Number(r.egresos), total: Number(r.neto) },
+    pagina: Number(r.pagina), limite, total: Number(r.cantidad), totalPaginas: Number(r.paginas) };
 };
 
 // ============================================
@@ -268,11 +208,15 @@ const registrarMovimiento = async ({
   rol,
   idCajaQuery,
 }) => {
+  if (!idUsuario) throw new Error("Usuario no autenticado");
+  if (!["apertura", "cierre", "ingreso", "egreso"].includes(tipo)) throw new Error("Tipo inválido");
+  if (typeof monto !== "number" || !Number.isFinite(monto) || monto < 0 || monto > 99999999.99 || Number(monto.toFixed(2)) !== monto || (["ingreso", "egreso"].includes(tipo) && monto <= 0)) throw new Error("Monto inválido: máximo dos decimales");
+  const centavos = Math.round(monto * 100);
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
 
-    const esAdmin = rol === "administrador";
+    const esAdmin = (rol === "administrador" || rol === "admin");
 
     let idCaja;
     if (esAdmin) {
@@ -305,6 +249,10 @@ const registrarMovimiento = async ({
     const { total, estado } = cajaRes.rows[0];
     const montoAnterior = Number(total);
     const estadoActual = estado;
+    const anteriorCentavos = Math.round(montoAnterior * 100);
+    if ((tipo === "apertura" || tipo === "cierre") && centavos !== anteriorCentavos) {
+      throw new Error("El saldo cambió. Actualiza la caja y confirma nuevamente el movimiento.");
+    }
 
     if (tipo === "apertura") {
       if (estadoActual === "abierta") {
@@ -328,17 +276,19 @@ const registrarMovimiento = async ({
       montoNuevo = Number(monto.toFixed(2));
       nuevoEstado = "cerrada";
     } else if (tipo === "ingreso") {
-      montoNuevo = Number((montoAnterior + monto).toFixed(2));
+      montoNuevo = (anteriorCentavos + centavos) / 100;
       nuevoEstado = "abierta";
     } else {
-      if (monto > montoAnterior) {
+      if (centavos > anteriorCentavos) {
         throw new Error(
           `No hay suficiente saldo en caja. Disponible: ${montoAnterior.toFixed(2)}`
         );
       }
-      montoNuevo = Number((montoAnterior - monto).toFixed(2));
+      montoNuevo = (anteriorCentavos - centavos) / 100;
       nuevoEstado = "abierta";
     }
+
+    if (montoNuevo > 99999999.99) throw new Error("El saldo excede el máximo permitido");
 
     await client.query(
       `UPDATE caja SET total = $1, estado = $2 WHERE id_caja = $3`,
@@ -350,7 +300,7 @@ const registrarMovimiento = async ({
          (id_caja, id_usuario, monto_nuevo, monto_anterior, monto,
           tipo_movimiento, descripcion)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
-       RETURNING id_transaccion_caja, fecha`,
+       RETURNING id_transaccion_caja, to_char(fecha, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha`,
       [
         idCaja,
         idUsuario,
